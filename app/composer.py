@@ -413,7 +413,7 @@ def compose(category: Dict[str, Any], merchant: Dict[str, Any], trigger: Dict[st
         f"AUDIENCE: {sheet['audience']}\nSALUTATION: {sheet.get('customer_first_name') or sheet['salutation']}\n"
         f"LANGUAGE: {sheet['language']}\nVOICE: {json.dumps(sheet['voice'], ensure_ascii=False)}\n"
         f"TABOO: {sheet['voice']['taboos']}\n"
-        f"FACTS:\n{json.dumps(sheet, ensure_ascii=False, indent=1)}"
+        f"FACTS:\n{json.dumps(sheet, ensure_ascii=False, separators=(',', ':'))}"
     )
     body, rationale, source = None, None, "template"
     if use_llm:

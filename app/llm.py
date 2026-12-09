@@ -55,6 +55,15 @@ def model_name() -> str:
     return os.getenv("LLM_MODEL") or OTHER_DEFAULTS.get(PROVIDER, "")
 
 
+_no_thinking: set = set()
+
+
+def _thinking_level(model: str) -> Optional[str]:
+    if model in _no_thinking or not model.startswith("gemini-3"):
+        return None
+    return os.getenv("LLM_THINKING", "low" if model.startswith("gemini-3.8") else "minimal")
+
+
 def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **headers})
@@ -67,11 +76,23 @@ def _call(system: str, user: str, timeout: float) -> str:
         now = time.time()
         for model in [m for m in GEMINI_MODELS if m not in _dead_models and _resting.get(m, 0) < now]:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            gen = {"temperature": 0, "responseMimeType": "application/json"}
+            level = _thinking_level(model)
+            if level:  # less "thinking" = much lower latency; our task is wording, not reasoning
+                gen["thinkingConfig"] = {"thinkingLevel": level}
             body = {"systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": user}]}],
-                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+                    "generationConfig": gen}
             try:
-                data = _post_json(url, body, {"x-goog-api-key": API_KEY}, timeout)
+                try:
+                    data = _post_json(url, body, {"x-goog-api-key": API_KEY}, timeout)
+                except urllib.error.HTTPError as e:
+                    if e.code != 400 or "thinkingConfig" not in gen:
+                        raise
+                    _err(f"{model} rejected thinkingLevel={level}; retrying without it")
+                    _no_thinking.add(model)
+                    gen.pop("thinkingConfig")
+                    data = _post_json(url, body, {"x-goog-api-key": API_KEY}, timeout)
             except urllib.error.HTTPError as e:
                 if e.code == 404:  # model not available for this key: try the next one
                     _dead_models.add(model)
