@@ -183,6 +183,24 @@ def _prewarm_worker():
 threading.Thread(target=_prewarm_worker, daemon=True).start()
 
 
+def _keep_awake():
+    """Free Render instances sleep after 15 min with no inbound traffic. Render sets
+    RENDER_EXTERNAL_URL; calling our own public URL every 10 min counts as traffic."""
+    import urllib.request
+    url = os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL")
+    if not url:
+        return
+    while True:
+        time.sleep(600)
+        try:
+            urllib.request.urlopen(url.rstrip("/") + "/v1/healthz", timeout=20).read()
+        except Exception as e:
+            print(f"[keepalive] {e}")
+
+
+threading.Thread(target=_keep_awake, daemon=True).start()
+
+
 def _clock_looks_simulated(now_t: Optional[dt.datetime]) -> bool:
     """True if `now` fits the dataset's timeline. If most stored triggers are already
     expired at `now`, the caller is using wall-clock time against an older simulated
