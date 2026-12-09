@@ -26,8 +26,9 @@ TIMEOUT = float(os.getenv("LLM_TIMEOUT", "8"))
 RPM = float(os.getenv("LLM_RPM", "12"))
 
 GEMINI_MODELS = [m for m in [os.getenv("LLM_MODEL")] if m] + [
-    "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    # Measured from Render on 2026-12-09 (tiny prompt): 3.5-flash-lite 2.5s, 3.1-flash-lite 0.5s,
+    # 3.6-flash ~36s (too slow for the judge's 10-30s budget), 3.8-flash free daily quota tiny.
+    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]
 OTHER_DEFAULTS = {"openai": "gpt-4o-mini", "groq": "llama-3.3-70b-versatile"}
 
 _cache: dict = {}
@@ -59,7 +60,7 @@ _no_thinking: set = set()
 
 
 def _thinking_level(model: str) -> Optional[str]:
-    if model in _no_thinking or not model.startswith("gemini-3"):
+    if model in _no_thinking or not model.startswith("gemini-3") or "lite" in model:
         return None
     return os.getenv("LLM_THINKING", "low" if model.startswith("gemini-3.8") else "minimal")
 
