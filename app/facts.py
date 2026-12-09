@@ -141,13 +141,13 @@ def language_hint(merchant: Dict[str, Any], customer: Optional[Dict[str, Any]]) 
         if pref in ("hi", "hindi"):
             return "Hindi (Devanagari not needed; Romanized Hindi with simple English words is fine)"
         if "hi" in pref:
-            return "Hindi-English code-mix (natural Hinglish)"
+            return "Hindi-English code-mix (natural Hinglish, mostly simple words)"
         if "mix" in pref:
             return f"English with a light touch of {pref.split('-')[0]} words only if natural; mostly English"
         return "English"
     langs = (merchant.get("identity") or {}).get("languages") or ["en"]
     if "hi" in langs:
-        return "English with a light natural Hinglish touch (one short Hindi phrase at most)"
+        return "English. You MAY add one short natural Hindi phrase (max 4 words); the rest must be English"
     return "English"
 
 
@@ -171,6 +171,7 @@ def trigger_lines(trigger: Dict[str, Any], category: Dict[str, Any]) -> List[str
         elif isinstance(v, list):
             out.append(f"{humanize(k)}: {', '.join(humanize(i) for i in v)}")
         elif isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            v = nice_date(v) if isinstance(v, str) and re.match(r"\d{4}-\d{2}-\d{2}", v) else v
             out.append(f"{humanize(k)}: {v if not isinstance(v, str) else humanize(v) if '_' in v and ' ' not in v else v}")
         elif isinstance(v, bool):
             out.append(f"{humanize(k)}: {'yes' if v else 'no'}")
@@ -188,11 +189,20 @@ def digest_lines(item: Optional[Dict[str, Any]]) -> List[str]:
     out = [f"title: {item.get('title')}", f"source: {item.get('source')}"]
     for k in ("trial_n", "patient_segment", "date", "credits", "summary", "actionable"):
         if item.get(k) not in (None, ""):
-            out.append(f"{humanize(k)}: {humanize(item[k]) if k == 'patient_segment' else item[k]}")
+            out.append(f"{humanize(k)}: {humanize(item[k]) if k == 'patient_segment' else nice_date(item[k])}")
     return out
 
 
 # ----------------------------- customer -----------------------------
+
+MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+
+
+def nice_date(v: Any) -> Any:
+    """'2026-05-12' -> '12 May 2026' so the LLM never prints raw ISO dates."""
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})(T.*)?", str(v)) if isinstance(v, str) else None
+    return f"{int(m.group(3))} {MONTHS[int(m.group(2)) - 1]} {m.group(1)}" if m else v
+
 
 def customer_lines(customer: Optional[Dict[str, Any]]) -> List[str]:
     if not customer:
@@ -205,7 +215,7 @@ def customer_lines(customer: Optional[Dict[str, Any]]) -> List[str]:
         out.append(f"age band: {humanize(ident['age_band'])}")
     for k in ("first_visit", "last_visit", "visits_total", "favourite_dish", "lifetime_value"):
         if rel.get(k) not in (None, "", []):
-            out.append(f"{humanize(k)}: {rel[k]}")
+            out.append(f"{humanize(k)}: {nice_date(rel[k])}")
     services = [s for s in rel.get("services_received") or [] if s != "..."]
     if services:
         out.append("services received: " + ", ".join(humanize(s) for s in services[-4:]))

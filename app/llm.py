@@ -99,6 +99,10 @@ def _call(system: str, user: str, timeout: float) -> str:
                     _dead_models.add(model)
                     _err(f"model {model} not found, trying next")
                     continue
+                if e.code in (500, 503):  # Google says the model is overloaded: try the next model now
+                    _resting[model] = time.time() + 30
+                    _err(f"{e.code} on {model} (overloaded), trying next")
+                    continue
                 if e.code == 429:  # this model's free quota is used up: rest it, try the next model
                     detail = e.read().decode(errors="ignore")
                     _resting[model] = time.time() + (3600 if "PerDay" in detail or "limit: 0" in detail else 60)
@@ -153,8 +157,7 @@ def complete_json(system: str, user: str, timeout: Optional[float] = None) -> Op
         text = _call(system, user, timeout or TIMEOUT).strip()
         if text.startswith("```"):
             text = text.strip("`").split("\n", 1)[-1].rsplit("```", 1)[0]
-        start, end = text.find("{"), text.rfind("}")
-        result = json.loads(text[start:end + 1])
+        result, _ = json.JSONDecoder().raw_decode(text[text.find("{"):])  # first JSON object only
     except urllib.error.HTTPError as e:
         if e.code == 429:
             _cooldown_until = time.time() + 20
