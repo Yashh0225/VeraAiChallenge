@@ -13,7 +13,7 @@ A FastAPI service that decides **when** to message a merchant (or their customer
 7. **Replies** (`app/replies.py`): rules route each message first. Auto-reply (regex or verbatim repeat) → one nudge, then `wait` 24h, then `end`. "Let's do it" → **action mode** with no more qualifying. Stop or hostile → `end` and suppress. Off-topic (GST) → polite decline and redirect. Questions → a grounded LLM answer.
 
 ## Model choice
-**Gemini Flash** (free tier): fast enough for the 10–30 s budgets and good at Hinglish. It falls back across `gemini-3.8-flash → 3.6-flash → 3.5-flash-lite` if a model isn't available. A rate limiter (`LLM_RPM`) and **pre-composing on trigger push** keep `/v1/tick` instant and within the free quota.
+**Gemini 3.5 Flash-Lite** (free tier), with **3.1 Flash-Lite** as an automatic backup. On Render I measured 3.5-flash-lite at about 2.5 s, while 3.6-flash took about 36 s for a tiny prompt (too slow for the 10–30 s judge budget) and 3.8-flash's free daily quota ran out. Overloaded (503), rate-limited (429) and missing (404) models are rested and the next one is tried. The rate limiter (`LLM_RPM`) and **pre-composing on trigger push** keep `/v1/tick` instant. `/v1/debug/llm` shows call counts, errors and drafts the validator rejected. In a live run of the 30 test pairs, 28 were LLM-written and 2 were caught inventing a number, so they fell back to templates.
 
 ## Tradeoffs
 - **Grounding over creativity**: the validator sometimes throws away a good LLM message, but it never fabricates, which caps scores at 5 if broken.

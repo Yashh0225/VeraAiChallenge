@@ -193,6 +193,41 @@ def digest_lines(item: Optional[Dict[str, Any]]) -> List[str]:
     return out
 
 
+KIND_KEYWORDS = {
+    "ipl": ["ipl", "match"], "festival": ["festival", "diwali", "wedding", "bridal"],
+    "seasonal": ["seasonal", "season", "summer", "resolution"], "competitor": ["compete", "competition", "price"],
+    "perf": ["trend", "visibility", "walk-in", "schedule"], "review": ["complaint", "review"],
+    "unverified": ["verified", "visibility"], "dormant": ["trend"], "curious": ["trend"],
+}
+
+
+def related_insights(trigger: Dict[str, Any], category: Dict[str, Any], limit: int = 2) -> List[str]:
+    """Category digest items related to this trigger kind (gives the LLM real data to add judgment,
+    e.g. 'Saturday IPL matches cut restaurant covers 12%')."""
+    kind = str(trigger.get("kind", "")).lower()
+    words = [w for k, ws in KIND_KEYWORDS.items() if k in kind for w in ws]
+    if not words:
+        return []
+    scored = []
+    for d in category.get("digest") or []:
+        text = f"{d.get('id', '')} {d.get('title', '')} {d.get('kind', '')}".lower()
+        hits = sum(w in text for w in words)
+        if hits:
+            scored.append((-hits, d.get("id", ""), d))
+    out = []
+    for _, _, d in sorted(scored)[:limit]:
+        out.append(f"{d.get('title')} — {d.get('summary', '')} (source: {d.get('source')})")
+    return out
+
+
+def weekday_of(iso: Any) -> Optional[str]:
+    import datetime as _dt
+    try:
+        return _dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).strftime("%A")
+    except ValueError:
+        return None
+
+
 # ----------------------------- customer -----------------------------
 
 MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
@@ -260,6 +295,9 @@ def build_fact_sheet(category: Dict[str, Any], merchant: Dict[str, Any],
         "trigger_urgency": trigger.get("urgency"),
         "trigger_facts": trigger_lines(trigger, category),
         "digest_item": digest_lines(digest),
+        "related_category_insights": [] if digest else related_insights(trigger, category),
+        "event_weekday": weekday_of((trigger.get("payload") or {}).get("match_time_iso")
+                                    or (trigger.get("payload") or {}).get("date")),
         "active_offers": active_offers(merchant),
         "category_offer_catalog": [o["title"] for o in (category.get("offer_catalog") or [])][:6],
         "performance": performance_lines(merchant, category),

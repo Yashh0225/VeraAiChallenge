@@ -147,10 +147,24 @@ On every `/v1/tick`, for each available trigger:
 
 ---
 
+## Phase 9: Debugging in production (a real story to tell in interviews)
+
+After deploying, every message was coming from the **templates**, not Gemini. Here's how we found out why, step by step:
+1. **Make the invisible visible.** We added `GET /v1/debug/llm`, which shows call counts, the last errors and rejected drafts, with no secrets.
+2. It showed `429 GenerateRequestsPerDayPerProjectPerModel-FreeTier`. The **free daily quota for gemini-3.8-flash** was used up, so it wasn't a bug in our key name.
+3. We switched to 3.6-flash and got timeouts. `GET /v1/debug/llm/probe` timed a tiny call: **36 s**, because the model "thinks" a lot by default. 3.5-flash-lite took **2.5 s** and 3.1-flash-lite **0.5 s**.
+4. Decision: use **3.5-flash-lite** first and 3.1-flash-lite as backup. On 503 "high demand" errors, automatically try the next model.
+5. Result: 28 of 30 test messages were LLM-written. The validator caught the LLM inventing "900 customers milestone" twice, and the template took over. **The guardrail paid off in production.**
+
+Lesson: the free fallback design (templates) meant the bot was never down while we debugged.
+
+---
+
 ## Interview cheat sheet: questions you may get
 
 - **Why not let the LLM do everything?** Because LLMs invent facts and the judge rejects those. Splitting "facts in code" from "wording in the LLM" makes the bot both accurate and natural.
-- **What if the LLM API fails?** The template fallback keeps it working, just less polished.
+- **What if the LLM API fails?** The template fallback keeps it working, just less polished. Overloaded or out-of-quota models are skipped automatically (see Phase 9).
+- **Why a "lite" model?** Latency beats raw quality here: the judge waits only 10–30 s, and our facts come from code anyway, so the LLM only needs to write well, not reason deeply.
 - **How do you avoid spamming?** Suppression keys, one message per recipient per tick, and respecting stop or hostile replies.
 - **How would you scale it?** Redis for the store, a queue for composing, per-category prompt tuning, and A/B testing on reply rates.
 - **What would you improve with more time?** Learn from reply data which triggers actually get responses, and rank triggers by expected reply rate instead of fixed urgency. Per-kind prompt A/B tests using the `prompt_version` we already record.
