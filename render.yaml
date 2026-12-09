@@ -11,5 +11,9 @@ services:
         value: gemini
       - key: LLM_API_KEY
         sync: false
+      - key: LLM_RPM
+        value: "12"
       - key: TEAM_NAME
         value: Yash
+      - key: PYTHON_VERSION
+        value: 3.12.7

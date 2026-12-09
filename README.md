@@ -1,32 +1,37 @@
-# Vera Bot: magicpin AI Challenge submission
+# Vera Bot: magicpin AI Challenge
 
-A small FastAPI service that decides **when** to message a merchant (or their customer) and writes **one specific WhatsApp message with one clear call to action**.
+A FastAPI service that decides **when** to message a merchant (or their customer) and writes **one specific WhatsApp message with one clear call to action**. It implements the 5 endpoints from `docs/challenge-testing-brief.md` plus `compose()` in `bot.py`.
 
-## Approach in one line
-**Code picks the facts, the LLM only writes the words, and a validator checks every number.**
+## Approach: code picks the facts, the LLM picks the words, a validator checks every number
 
-## How a message is made
-1. **Context store** (`app/store.py`): keeps the latest version of every category, merchant, customer and trigger. Same version twice is a no-op; a higher version replaces atomically.
-2. **Decide** (`app/main.py → plan_tick`): on every `/v1/tick`, drop expired triggers and triggers without real merchant data, rank the rest by priority, keep at most one message per recipient, cap at 20.
-3. **Fact sheet** (`app/facts.py`): deterministic code extracts the merchant's name, locality, metrics vs peer median, real offers, the trigger's details, the customer's history and the category voice (clinical for dentists, visual for salons, timely for restaurants, utility-first for pharmacies).
-4. **Write** (`app/composer.py`): the LLM gets only the fact sheet and strict rules: open with the trigger, cite 1–2 real numbers, match the voice, end with one yes/no CTA.
-5. **Validate**: any number in the message that is not in the fact sheet means rejection, and we fall back to a deterministic template that is still specific. Hallucinations cannot reach the merchant.
-6. **Replies** (`app/replies.py`): rules classify accept / decline / question / auto-reply / stop / hostile before any LLM call. Auto-replies → `wait` (then `end` on repeat), stop or hostile → polite `end`, accept → confirm plus next low-effort step.
+1. **Context store** (`app/store.py`): latest version per `(scope, context_id)`. Same or older version → `409 stale_version`. Higher version replaces atomically.
+2. **Decide** (`plan_tick` in `app/main.py`): drop triggers that are expired, already sent (suppression key), missing merchant/customer data, without customer consent, or for merchants who opted out. Rank by `urgency`, send at most one message per recipient per tick, cap at 20.
+3. **Fact sheet** (`app/facts.py`): deterministic extraction of the salutation (`Dr. Meera`), the resolved digest item (`top_item_id` → title, source, trial_n), CTR/views/calls vs `peer_stats`, active offers, customer aggregate, review themes, signals, customer state, and a language hint (Hinglish for `hi` customers).
+4. **Playbook per trigger kind** (`PLAYBOOK` in `app/composer.py`): 26 kinds, each with an angle (for example, research means citing the source and tying it to the cohort), a CTA type and a follow-up action.
+5. **Write**: Gemini (temperature 0, JSON output) gets the playbook, the voice (tone, allowed vocab, taboos) and only the fact sheet.
+6. **Validate**: reject any number not in the fact sheet, taboo words, URLs and repeats, then fall back to a **grounded template** for that kind. Templates also cover rate limits, timeouts and a missing key.
+7. **Replies** (`app/replies.py`): rules route each message first. Auto-reply (regex or verbatim repeat) → one nudge, then `wait` 24h, then `end`. "Let's do it" → **action mode** with no more qualifying. Stop or hostile → `end` and suppress. Off-topic (GST) → polite decline and redirect. Questions → a grounded LLM answer.
 
 ## Model choice
-Gemini Flash (`gemini-3.8-flash`, free tier) at temperature 0 with a response cache, so the same input always returns the same output. Switch providers with `LLM_PROVIDER=gemini|openai|groq|none`. With `none`, the bot runs fully on templates.
+**Gemini Flash** (free tier): fast enough for the 10–30 s budgets and good at Hinglish. It falls back across `gemini-3.8-flash → 3.6-flash → 3.5-flash-lite` if a model isn't available. A rate limiter (`LLM_RPM`) and **pre-composing on trigger push** keep `/v1/tick` instant and within the free quota.
 
 ## Tradeoffs
-- **Rules plus LLM, not pure LLM**: less creative, but no made-up facts and predictable decisions, which the judge rewards.
-- **In-memory store**: simple and fast. A restart loses context, but the judge re-pushes it. Redis would be the next step.
-- **20 s tick budget**: LLM calls run in parallel, and anything slower falls back to a template, so we never break the 30 s timeout.
-- **Regex reply classifier**: instant and testable, but can miss unusual phrasing. The LLM handles the leftover "question/other" cases.
+- **Grounding over creativity**: the validator sometimes throws away a good LLM message, but it never fabricates, which caps scores at 5 if broken.
+- **Rules for reply routing**: instant and testable. The LLM only handles the long tail.
+- **In-memory state**: simple, and fine for a 60-minute test window. Redis would be the production choice.
+- **Clock guard**: expiry is only enforced when `now` fits the dataset timeline, so a wall-clock judge doesn't make the bot go silent.
 
-## Run
+## What extra context would help most
+Real open appointment slots per merchant, the merchant's past reply rates by trigger kind (to rank triggers by expected engagement), and per-customer last-message history.
+
+## Run and test
 ```bash
 pip install -r requirements.txt
-export LLM_PROVIDER=gemini LLM_API_KEY=...   # or LLM_PROVIDER=none
-uvicorn app.main:app --port 8000
-python -m pytest -q
+export LLM_PROVIDER=gemini LLM_API_KEY=<your key>     # or LLM_PROVIDER=none
+uvicorn app.main:app --port 8080
+python -m pytest -q                                     # 7 tests on the official seed data
+python dataset/generate_dataset.py --seed-dir dataset --out expanded
+python scripts/local_harness.py                         # mini judge harness
+python scripts/make_submission.py                       # submission.jsonl for the 30 test pairs
 ```
-Deploy: `render.yaml` (Render) or `Dockerfile` (anywhere). Health check: `/v1/healthz`.
+Deploy with `render.yaml` (Render) or `Dockerfile`. Set `LLM_API_KEY` in the host's environment, never in Git.

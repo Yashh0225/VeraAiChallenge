@@ -1,194 +1,285 @@
 """Phase 3: pick the facts with plain code (no AI here).
 
-Why? An LLM that is asked "write a message about this merchant" will happily
-invent numbers. The judge punishes made-up facts. So code decides WHAT to say
-(the real numbers, the offer, the reason to act now), and the LLM only decides
-HOW to say it.
+Why? An LLM asked to "write a message about this merchant" will happily invent
+numbers. The judge punishes made-up facts hard. So code decides WHAT can be
+said (real numbers, real offers, the real reason to act now) and the LLM only
+decides HOW to say it.
 
-The real data schema comes from the starter kit. This module is written to be
-forgiving: it searches nested dictionaries for common key names, so small
-schema differences do not break it.
+Field names below follow the official dataset (dataset/*.json and
+docs/challenge-testing-brief.md section 3).
 """
-from typing import Any, Dict, Iterable, List, Optional
+import re
+from typing import Any, Dict, List, Optional
 
-# ---------- small helpers to dig values out of unknown nested JSON ----------
+# ----------------------------- small helpers -----------------------------
 
-def dig(d: Any, *keys: str, default: Any = None) -> Any:
-    """Return the first value found for any of `keys`, searching nested dicts."""
-    if not isinstance(d, dict):
-        return default
-    lowered = {str(k).lower(): v for k, v in d.items()}
-    for k in keys:
-        if k.lower() in lowered and lowered[k.lower()] not in (None, "", [], {}):
-            return lowered[k.lower()]
-    for v in d.values():
-        if isinstance(v, dict):
-            found = dig(v, *keys, default=None)
-            if found not in (None, "", [], {}):
-                return found
-    return default
+def pct(x: Any) -> Optional[str]:
+    """0.021 -> '2.1%', -0.5 -> '50%' (sign handled by the caller's wording)."""
+    try:
+        v = abs(float(x)) * 100
+    except (TypeError, ValueError):
+        return None
+    return f"{v:.1f}".rstrip("0").rstrip(".") + "%"
 
 
-def as_list(x: Any) -> List[Any]:
-    if x is None:
-        return []
-    if isinstance(x, list):
-        return x
-    if isinstance(x, dict):
-        return list(x.values())
-    return [x]
+def money(x: Any) -> str:
+    try:
+        return f"₹{int(float(x)):,}"
+    except (TypeError, ValueError):
+        return str(x)
 
 
-def fmt_num(v: Any) -> str:
-    if isinstance(v, bool):
-        return str(v)
-    if isinstance(v, float):
-        return f"{v:.1f}".rstrip("0").rstrip(".") if abs(v) < 1000 else f"{v:,.0f}"
-    if isinstance(v, int):
-        return f"{v:,}" if abs(v) >= 10000 else str(v)
-    return str(v)
+def humanize(s: Any) -> str:
+    return str(s).replace("_", " ").strip()
 
 
-ACRONYMS = {"ctr": "CTR", "gmv": "GMV", "aov": "AOV", "roi": "ROI", "30d": "(30d)", "7d": "(7d)"}
+def first_name_of(customer_name: str) -> str:
+    """'Aanya (parent: Sneha)' -> we message the parent, 'Sneha'."""
+    m = re.search(r"parent:\s*([^)]+)\)", customer_name or "")
+    if m:
+        return m.group(1).strip()
+    return (customer_name or "").strip()
 
 
-def pretty_key(k: str) -> str:
-    words = str(k).replace(".", " ").replace("_", " ").split()
-    return " ".join(ACRONYMS.get(w.lower(), w) for w in words)
+# ----------------------------- category -----------------------------
 
-# ---------- category voice: how each business type should sound ----------
-
-CATEGORY_VOICE = {
-    "dentist": "clinical, calm and trustworthy. Talk about patients, recalls, hygiene, appointments. No hype, no emojis.",
-    "salon": "warm and visual. Talk about looks, styles, bridal/festive bookings, before-after. One emoji is fine.",
-    "restaurant": "timely and appetising. Talk about covers, orders, peak hours, dishes, weekends and festivals.",
-    "gym": "energetic and goal-driven. Talk about members, renewals, trial passes, batches, streaks.",
-    "pharmac": "utility-first and precise. Talk about refills, stock, delivery time, chronic-care customers. No hype.",
-}
+def find_digest_item(category: Dict[str, Any], item_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not item_id:
+        return None
+    for d in category.get("digest") or []:
+        if d.get("id") == item_id:
+            return d
+    return None
 
 
-def category_slug(category: Dict[str, Any], merchant: Dict[str, Any]) -> str:
-    raw = (dig(category, "slug", "category_id", "id", "name", "category")
-           or dig(merchant, "category", "category_id", "vertical") or "")
-    return str(raw).lower()
+def voice_of(category: Dict[str, Any]) -> Dict[str, Any]:
+    v = category.get("voice") or {}
+    return {
+        "tone": humanize(v.get("tone", "friendly_practical")),
+        "register": humanize(v.get("register", "")),
+        "code_mix": humanize(v.get("code_mix", "")),
+        "vocab_allowed": (v.get("vocab_allowed") or [])[:10],
+        "taboos": v.get("vocab_taboo") or [],
+    }
 
 
-def category_voice(slug: str, category: Dict[str, Any]) -> str:
-    given = dig(category, "voice", "tone", "voice_guidelines", "style")
-    for key, voice in CATEGORY_VOICE.items():
-        if key in slug:
-            return f"{voice} {given}" if isinstance(given, str) else voice
-    return given if isinstance(given, str) else "friendly, short and practical."
+# ----------------------------- merchant -----------------------------
 
-# ---------- the main job: build a fact sheet ----------
-
-def merchant_name(merchant: Dict[str, Any]) -> str:
-    return str(dig(merchant, "owner_name", "contact_name", "display_name", "name",
-                   "business_name", default="there"))
+def salutation(merchant: Dict[str, Any], category_slug: str) -> str:
+    ident = merchant.get("identity") or {}
+    first = ident.get("owner_first_name")
+    if first:
+        # Dentists are addressed as "Dr. X" (category voice salutation_examples).
+        return f"Dr. {first}" if category_slug == "dentists" and not first.startswith("Dr") else first
+    return f"{ident.get('name', 'there')} team"
 
 
-def business_name(merchant: Dict[str, Any]) -> Optional[str]:
-    v = dig(merchant, "business_name", "store_name", "name")
-    return str(v) if v else None
+def active_offers(merchant: Dict[str, Any]) -> List[str]:
+    return [o["title"] for o in merchant.get("offers") or []
+            if o.get("title") and o.get("status", "active") == "active"]
 
 
-def offers_of(merchant: Dict[str, Any]) -> List[str]:
+def performance_lines(merchant: Dict[str, Any], category: Dict[str, Any]) -> List[str]:
+    perf = merchant.get("performance") or {}
+    peer = category.get("peer_stats") or {}
+    days = perf.get("window_days", 30)
     out = []
-    for o in as_list(dig(merchant, "offers", "offer_catalog", "catalog", "deals")):
-        if isinstance(o, dict):
-            title = dig(o, "title", "name", "label", "description")
-            price = dig(o, "price", "offer_price", "amount")
-            if title and price is not None:
-                p = str(price)
-                out.append(f"{title} @ ₹{p}" if p.replace(".", "").isdigit() else f"{title} @ {p}")
-            elif title:
-                out.append(str(title))
-        elif isinstance(o, str):
-            out.append(o)
-    return out[:3]
+    if perf.get("ctr") is not None:
+        line = f"CTR {pct(perf['ctr'])} (last {days}d)"
+        if peer.get("avg_ctr") is not None:
+            rel = "below" if perf["ctr"] < peer["avg_ctr"] else "above"
+            line += f", {rel} peer median {pct(peer['avg_ctr'])}"
+        out.append(line)
+    for key, peer_key in (("views", "avg_views_30d"), ("calls", "avg_calls_30d"), ("directions", "avg_directions_30d")):
+        if perf.get(key) is not None:
+            line = f"{perf[key]} {key} in last {days}d"
+            if peer.get(peer_key) is not None:
+                line += f" (peer avg {peer[peer_key]})"
+            out.append(line)
+    if perf.get("leads") is not None:
+        out.append(f"{perf['leads']} leads in last {days}d")
+    for k, v in (perf.get("delta_7d") or {}).items():
+        p = pct(v)
+        if p and float(v) != 0:
+            metric = k.replace("_pct", "")
+            out.append(f"{metric} {'up' if float(v) > 0 else 'down'} {p} vs previous week")
+    return out
 
 
-def numeric_items(d: Any, prefix: str = "") -> Iterable[tuple]:
-    if isinstance(d, dict):
-        for k, v in d.items():
-            name = f"{prefix}{k}"
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                yield name, v
-            elif isinstance(v, dict):
-                yield from numeric_items(v, prefix=f"{name}.")
-
-
-def performance_facts(merchant: Dict[str, Any], category: Dict[str, Any]) -> List[str]:
-    perf = dig(merchant, "performance", "metrics", "stats") or {}
-    bench = dig(category, "peer_benchmarks", "benchmarks", "peer_median", "peer_stats") or {}
-    facts = []
-    for key, val in numeric_items(perf):
-        leaf = key.split(".")[-1]
-        peer = dig(bench, leaf) if isinstance(bench, dict) else None
-        unit = "%" if any(t in leaf.lower() for t in ("ctr", "rate", "pct", "percent", "conversion")) else ""
-        if isinstance(peer, (int, float)) and not isinstance(peer, bool):
-            facts.append(f"{pretty_key(key)}: {fmt_num(val)}{unit} vs peer median {fmt_num(peer)}{unit}")
-        else:
-            facts.append(f"{pretty_key(key)}: {fmt_num(val)}{unit}")
-    return facts[:8]
-
-
-def trigger_facts(trigger: Dict[str, Any]) -> List[str]:
-    facts = []
-    skip = {"merchant_id", "customer_id", "id", "trigger_id", "scope", "version"}
-    payload = dig(trigger, "payload", "data", "details") or trigger
-    for k, v in (payload.items() if isinstance(payload, dict) else []):
-        if k in skip:
+def aggregate_lines(merchant: Dict[str, Any]) -> List[str]:
+    out = []
+    for k, v in (merchant.get("customer_aggregate") or {}).items():
+        if v is None:
             continue
-        if isinstance(v, (str, int, float)) and not isinstance(v, bool) and len(str(v)) < 160:
-            facts.append(f"{pretty_key(k)}: {fmt_num(v)}")
-        elif isinstance(v, list) and v and all(isinstance(i, str) for i in v):
-            facts.append(f"{pretty_key(k)}: {', '.join(v[:3])}")
-    return facts[:8]
+        if isinstance(v, float) and v < 1 and ("pct" in k or "share" in k):
+            out.append(f"{humanize(k).replace(' pct', '')}: {pct(v)}")
+        else:
+            out.append(f"{humanize(k)}: {v}")
+    return out
 
 
-def trigger_kind(trigger: Dict[str, Any], trigger_id: str = "") -> str:
-    return str(dig(trigger, "kind", "type", "trigger_type", "name", default=trigger_id or "update")).lower()
+def history_lines(merchant: Dict[str, Any], n: int = 2) -> List[str]:
+    out = []
+    for turn in (merchant.get("conversation_history") or [])[-n:]:
+        out.append(f"{turn.get('from')} ({str(turn.get('ts', ''))[:10]}): {turn.get('body', '')[:160]}")
+    return out
 
 
-def customer_facts(customer: Optional[Dict[str, Any]]) -> List[str]:
+def review_lines(merchant: Dict[str, Any]) -> List[str]:
+    out = []
+    for r in merchant.get("review_themes") or []:
+        line = f"{humanize(r.get('theme'))} ({r.get('sentiment')}, {r.get('occurrences_30d')}x in 30d)"
+        if r.get("common_quote"):
+            line += f' quote: "{r["common_quote"]}"'
+        out.append(line)
+    return out
+
+
+def language_hint(merchant: Dict[str, Any], customer: Optional[Dict[str, Any]]) -> str:
+    if customer:
+        pref = str((customer.get("identity") or {}).get("language_pref", "english")).lower()
+        if pref in ("hi", "hindi"):
+            return "Hindi (Devanagari not needed; Romanized Hindi with simple English words is fine)"
+        if "hi" in pref:
+            return "Hindi-English code-mix (natural Hinglish)"
+        if "mix" in pref:
+            return f"English with a light touch of {pref.split('-')[0]} words only if natural; mostly English"
+        return "English"
+    langs = (merchant.get("identity") or {}).get("languages") or ["en"]
+    if "hi" in langs:
+        return "English with a light natural Hinglish touch (one short Hindi phrase at most)"
+    return "English"
+
+
+# ----------------------------- trigger -----------------------------
+
+PCT_KEYS = ("delta_pct", "perf_dip_pct", "estimated_uplift_pct")
+
+
+def trigger_lines(trigger: Dict[str, Any], category: Dict[str, Any]) -> List[str]:
+    p = trigger.get("payload") or {}
+    if p.get("placeholder"):
+        return []  # generated triggers carry no detail: rely on merchant data instead
+    out = []
+    for k, v in p.items():
+        if k in ("category", "top_item_id", "digest_item_id", "alert_id", "category_relevance"):
+            continue
+        if k in PCT_KEYS or k.endswith("_pct"):
+            out.append(f"{humanize(k)}: {'-' if float(v) < 0 else '+'}{pct(v)}")
+        elif k == "available_slots" or k == "next_session_options":
+            out.append(f"{humanize(k)}: " + " | ".join(s.get("label", s.get("iso", "")) for s in v))
+        elif isinstance(v, list):
+            out.append(f"{humanize(k)}: {', '.join(humanize(i) for i in v)}")
+        elif isinstance(v, (str, int, float)) and not isinstance(v, bool):
+            out.append(f"{humanize(k)}: {v if not isinstance(v, str) else humanize(v) if '_' in v and ' ' not in v else v}")
+        elif isinstance(v, bool):
+            out.append(f"{humanize(k)}: {'yes' if v else 'no'}")
+    return out
+
+
+def digest_for_trigger(trigger: Dict[str, Any], category: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    p = trigger.get("payload") or {}
+    return find_digest_item(category, p.get("top_item_id") or p.get("digest_item_id") or p.get("alert_id"))
+
+
+def digest_lines(item: Optional[Dict[str, Any]]) -> List[str]:
+    if not item:
+        return []
+    out = [f"title: {item.get('title')}", f"source: {item.get('source')}"]
+    for k in ("trial_n", "patient_segment", "date", "credits", "summary", "actionable"):
+        if item.get(k) not in (None, ""):
+            out.append(f"{humanize(k)}: {humanize(item[k]) if k == 'patient_segment' else item[k]}")
+    return out
+
+
+# ----------------------------- customer -----------------------------
+
+def customer_lines(customer: Optional[Dict[str, Any]]) -> List[str]:
     if not customer:
         return []
-    facts = []
-    for label, keys in (("customer name", ("name", "first_name", "customer_name")),
-                        ("last visit", ("last_visit", "last_visit_date", "last_order_date")),
-                        ("visits", ("visit_count", "visits", "total_visits", "orders")),
-                        ("last service", ("last_service", "last_purchase", "last_item")),
-                        ("preferences", ("preferences", "interests", "tags")),
-                        ("language", ("language", "preferred_language"))):
-        v = dig(customer, *keys)
-        if v not in (None, "", [], {}):
-            v = ", ".join(map(str, v[:3])) if isinstance(v, list) else v
-            facts.append(f"{label}: {fmt_num(v)}")
-    return facts
+    ident = customer.get("identity") or {}
+    rel = customer.get("relationship") or {}
+    pref = customer.get("preferences") or {}
+    out = [f"name: {ident.get('name')}", f"state: {humanize(customer.get('state', ''))}"]
+    if ident.get("age_band"):
+        out.append(f"age band: {humanize(ident['age_band'])}")
+    for k in ("first_visit", "last_visit", "visits_total", "favourite_dish", "lifetime_value"):
+        if rel.get(k) not in (None, "", []):
+            out.append(f"{humanize(k)}: {rel[k]}")
+    services = [s for s in rel.get("services_received") or [] if s != "..."]
+    if services:
+        out.append("services received: " + ", ".join(humanize(s) for s in services[-4:]))
+    if rel.get("chronic_conditions"):
+        out.append("chronic conditions: " + ", ".join(humanize(c) for c in rel["chronic_conditions"]))
+    for k, v in pref.items():
+        if k not in ("channel",) and v not in (None, ""):
+            out.append(f"preference {humanize(k)}: {humanize(v) if isinstance(v, str) else v}")
+    if pref.get("channel") and "via" in str(pref["channel"]):
+        out.append(f"message is read by: {humanize(pref['channel']).replace('whatsapp via ', '')} (address them politely)")
+    consent = customer.get("consent") or {}
+    out.append("consent scope: " + (", ".join(humanize(s) for s in consent.get("scope") or []) or "none"))
+    return out
 
+
+def customer_can_be_messaged(customer: Optional[Dict[str, Any]]) -> bool:
+    if not customer:
+        return True
+    pref = customer.get("preferences") or {}
+    consent = customer.get("consent") or {}
+    return bool(consent.get("scope")) and pref.get("reminder_opt_in", True) is not False
+
+
+# ----------------------------- the fact sheet -----------------------------
 
 def build_fact_sheet(category: Dict[str, Any], merchant: Dict[str, Any],
-                     trigger: Dict[str, Any], customer: Optional[Dict[str, Any]],
-                     trigger_id: str = "") -> Dict[str, Any]:
-    slug = category_slug(category, merchant)
-    return {
-        "category": slug or "local business",
-        "voice": category_voice(slug, category),
-        "merchant_name": merchant_name(merchant),
-        "business_name": business_name(merchant),
-        "locality": dig(merchant, "locality", "area", "neighbourhood", "city"),
-        "trigger_kind": trigger_kind(trigger, trigger_id),
-        "trigger_facts": trigger_facts(trigger),
-        "performance": performance_facts(merchant, category),
-        "offers": offers_of(merchant),
-        "customer": customer_facts(customer),
+                     trigger: Dict[str, Any], customer: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    slug = category.get("slug") or merchant.get("category_slug") or ""
+    ident = merchant.get("identity") or {}
+    digest = digest_for_trigger(trigger, category)
+    sheet = {
+        "category": slug,
         "audience": "customer" if customer else "merchant",
+        "salutation": salutation(merchant, slug),
+        "owner_first_name": ident.get("owner_first_name"),
+        "business_name": ident.get("name"),
+        "locality": ", ".join(x for x in (ident.get("locality"), ident.get("city")) if x),
+        "language": language_hint(merchant, customer),
+        "voice": voice_of(category),
+        "trigger_kind": trigger.get("kind", "update"),
+        "trigger_source": trigger.get("source"),
+        "trigger_urgency": trigger.get("urgency"),
+        "trigger_facts": trigger_lines(trigger, category),
+        "digest_item": digest_lines(digest),
+        "active_offers": active_offers(merchant),
+        "category_offer_catalog": [o["title"] for o in (category.get("offer_catalog") or [])][:6],
+        "performance": performance_lines(merchant, category),
+        "customer_aggregate": aggregate_lines(merchant),
+        "signals": [humanize(s) for s in merchant.get("signals") or []],
+        "review_themes": review_lines(merchant),
+        "subscription": {k: v for k, v in (merchant.get("subscription") or {}).items() if v is not None},
+        "recent_conversation": history_lines(merchant),
+        "customer": customer_lines(customer),
+        "customer_first_name": first_name_of((customer or {}).get("identity", {}).get("name", "")) if customer else None,
     }
+    if not customer:
+        sheet.pop("customer")
+        sheet.pop("customer_first_name")
+    return sheet
+
+
+NUM_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def numbers_in(text: str) -> set:
+    out = set()
+    for n in NUM_RE.findall(text):
+        try:
+            out.add(float(n.replace(",", "")))
+        except ValueError:
+            pass
+    return out
 
 
 def allowed_numbers(sheet: Dict[str, Any]) -> set:
     """Every number that appears in the fact sheet. The message may only use these."""
-    import re
-    text = repr(sheet)
-    return {n.replace(",", "") for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)}
+    return numbers_in(repr(sheet))

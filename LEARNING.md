@@ -34,6 +34,7 @@ Read it top to bottom once, then open the matching code file for each phase.
 The 5 endpoints:
 - `GET /v1/healthz`: "Are you alive?" Three failures and we're disqualified, so it does nothing heavy.
 - `GET /v1/metadata`: our team name and approach.
+- `POST /v1/teardown`: wipe everything at the end (privacy rule).
 - `POST /v1/context`: the judge gives us data.
 - `POST /v1/tick`: the judge's alarm clock: "Anything to send now?"
 - `POST /v1/reply`: a merchant answered, so what do we do next?
@@ -44,97 +45,105 @@ The 5 endpoints:
 
 ## Phase 2: Memory, the context store (`app/store.py`)
 
-**Concept: state.** The judge sends data once and expects us to remember it.
+**Concept: state.** The judge sends data once (5 categories, 50 merchants, 200 customers, then triggers) and expects us to remember it.
 
 We keep a dictionary `(scope, id) → {version, payload}`.
 
-**Concept: idempotency.** Sending the same thing twice has the same effect as sending it once. The judge may retry requests, so:
-- same version → ignore ("no-op"),
-- higher version → replace,
-- lower version → ignore (it's old news).
+**Concept: idempotency + versioning.** Sending the same thing twice has the same effect as once.
+- Same or older version → reply **409 `stale_version`** (exactly what `docs/examples/api-call-examples.md` 1.5 expects).
+- Higher version → replace the old one. This is how the judge injects new digest items and new performance numbers mid-test, and our next message automatically uses them.
+- Bad scope → **400**.
 
-**Concept: thread lock.** Several requests can arrive at the same moment (10 per second). A `Lock` stops two of them from editing the dictionary at once.
-
-*Tradeoff:* everything lives in RAM, so a restart forgets it. That's fine for this challenge. In production I'd use Redis or a database.
+**Concept: thread lock.** Up to 10 requests per second can arrive at once. A `Lock` stops two of them from editing the dictionary at the same time.
 
 ---
 
 ## Phase 3: Picking facts with code, not AI (`app/facts.py`)
 
 **Key idea of the whole project:**
-> Code decides WHAT to say. The LLM only decides HOW to say it.
+> Code decides WHAT can be said. The LLM only decides HOW to say it.
 
-`build_fact_sheet()` produces a small, clean dictionary like:
-```
-merchant_name: Dr. Meera
-trigger_kind: research_digest
-performance: ["CTR: 2.1% vs peer median 3%"]
-offers: ["Dental Cleaning @ ₹299"]
-voice: clinical, calm, trustworthy...
-```
-- **Peer comparison** ("2.1% vs 3%") is the most persuasive fact for a merchant, so we compute it in code.
-- **Category voice** is a simple lookup table. Dentist → clinical, salon → visual, and so on. This directly targets the "category fit" score.
-- `dig()` searches nested JSON for common key names, so small changes in the data format don't break us.
+`build_fact_sheet()` reads the real dataset fields and produces a clean summary:
+- `salutation`: "Dr. Meera" for dentists (the judge checks the "Dr." prefix), the owner's first name otherwise.
+- `digest_item`: the trigger only says `top_item_id: d_2026W17_jida_fluoride`. Code **looks it up** in the category digest to get the title, source ("JIDA Oct 2026, p.14"), trial size (2,100) and summary.
+- `performance`: CTR 2.1% **vs peer median 3%**. Comparing against peers is the most persuasive fact for a merchant.
+- `active_offers`: only `status: active` ones. Expired offers would be a wrong fact.
+- `customer`: name, state (lapsed_soft…), last visit, preferred slots, consent, language.
+- `language`: Hinglish for customers with `hi-en mix`, English plus a light touch for merchants.
 
 ---
 
-## Phase 4: Writing the message with an LLM (`app/composer.py`, `app/llm.py`)
+## Phase 4: Writing the message (`app/composer.py`, `app/llm.py`)
 
-**Prompt design:** the system prompt is a list of hard rules (use only the given facts, open with the trigger, 1–2 real numbers, one yes/no CTA, max 300 chars). We ask for **JSON output** (`{"body", "rationale"}`) so code can read it reliably.
+**Concept: routing by trigger kind (playbooks).** A research digest, a recall reminder and a competitor alert need different messages. `PLAYBOOK` has 26 kinds. Each has:
+- an **angle** (what a great message for that kind does, for example "cite the source, link it to their cohort"),
+- a **CTA type** (`binary_yes_no`, `open_ended`, `multi_choice_slot`),
+- a **next step** (what we do if they say yes; the reply handler reuses it).
 
-**Concept: guardrail / validator.** After the LLM answers, `validate()` pulls every number out of the message and checks that it exists in the fact sheet. If the LLM invented "40% off", we throw that message away.
+**Prompt design:** the system prompt is a list of hard rules taken from the brief's "anti-patterns" section: no preamble, no invented facts, one CTA at the end, no URLs, no taboo words, cite sources. We ask for **JSON output** so code can read it reliably.
 
-**Concept: graceful fallback.** If the LLM is slow, down, out of free quota, or hallucinated, we use `template_message()`. It's plain code, but it still uses the name, trigger, metric and offer. The bot never goes silent.
+**Concept: guardrail / validator.** After the LLM answers, `validate()` checks:
+1. every number in the message exists in the fact sheet (no "40% off" made up),
+2. no taboo word from the category voice ("guaranteed", "miracle"…),
+3. no URL (the brief gives −3 per URL),
+4. not a repeat of an earlier message.
+If any check fails, we throw the LLM text away.
 
-**Determinism:** temperature 0 plus a cache keyed on the prompt means the same input gives the same output. The judge checks for "unstable responses".
+**Concept: graceful fallback.** `template_message()` is plain code with one template per trigger kind. It still uses the name, the trigger, real numbers and the offer. It's used when the LLM is slow, out of free quota, missing, or failed the validator, so the bot is never silent and never wrong.
 
-**Why plain `urllib` and not an SDK?** It has zero extra dependencies and lets us switch providers (Gemini, OpenAI or Groq) with one env variable.
+**Free-tier survival (`llm.py`):**
+- *Rate limiter*: at most `LLM_RPM` calls per minute. After a 429 error it pauses for 20 s.
+- *Model fallback*: if `gemini-3.8-flash` isn't available for your key (404), it tries the next model.
+- *Determinism*: temperature 0 plus a cache, so the same input gives the same output.
 
 ---
 
 ## Phase 5: Handling replies (`app/replies.py`)
 
-Real merchants reply in messy ways. The judge tests this on purpose: auto-replies, hostile messages, off-topic chat.
+The judge's replay tests are exactly the three pain points from the brief. We **classify first with rules** (fast, free, predictable):
 
-We **classify first with regex rules** (fast, free, predictable):
-
-| Message type | Example | Our action |
+| Message | Example | Our action |
 |---|---|---|
-| auto_reply | "Thank you for contacting us…" | `wait`; on the 2nd one, `end` |
-| stop / hostile | "stop", "this is spam" | `end` with a polite one-liner |
-| decline | "no", "not now" | offer to check back later |
-| accept | "yes", "haan", "ok" | confirm plus one next small step |
-| question / other | "how much will it cost?" | LLM answers using only known facts |
+| auto-reply (regex **or** same text repeated) | "Thank you for contacting us…" | 1st: one short nudge for the owner · 2nd: `wait` 24h · 3rd: `end` |
+| stop / hostile | "Stop messaging me, useless spam" | `end` + never message this merchant again |
+| accept / intent | "Ok let's do it", "haan", "go ahead" | **action mode**: "on it, sharing the draft in 10 min, reply CONFIRM". No qualifying questions (production Vera's mistake). |
+| off-topic | "help me file GST?" | politely decline, steer back to the plan |
+| decline / later | "no" / "busy, later" | `end` / `wait` 1h |
+| question | "how much will it cost?" | LLM answers using only known facts |
 
-A turn cap (8) stops endless loops. Respecting "stop" matters: spamming a merchant is the worst possible decision.
+Auto-replies are counted **per merchant**, not just per conversation, because the judge simulator sends each auto-reply with a new conversation id.
 
 ---
 
 ## Phase 6: The decision loop (`plan_tick` in `app/main.py`)
 
-On every tick:
-1. Look up each available trigger. Skip it if it's **expired** or the **merchant is unknown** (never message without data).
-2. **Rank** by priority/urgency.
-3. **One message per recipient per tick** (no spamming).
-4. **Suppression key** (like `research:m_001:2026-W17`): if we already sent it, don't send it again.
-5. Compose up to 20 messages **in parallel threads**, with a 20-second budget. Anything not done in time gets the instant template. The judge's limit is 30 s, so we're always safe.
+On every `/v1/tick`, for each available trigger:
+1. Skip it if the merchant (or customer) data is missing. We never message blind.
+2. Skip it if it's **expired**, already **sent** (suppression key), the customer has **no consent**, or the merchant **opted out**.
+3. **Rank by urgency** (1–5) and send **one message per recipient per tick**. Restraint is rewarded and spam is penalised.
+4. Compose in **parallel threads** with a 9 s budget. Anything slower gets the instant template.
+
+**Pre-composing:** when a trigger is pushed to `/v1/context`, a background thread already asks the LLM for the message. By the time `/v1/tick` arrives, the answer is usually ready, which keeps it instant and spreads LLM calls over time (good for free quota).
+
+**Clock guard:** the official `judge_simulator.py` sends the *real* date (Dec 2026) while the dataset's triggers expire in mid-2026. If more than half the triggers look expired at `now`, we assume the clock is wall time, not simulated, and don't drop everything.
 
 ---
 
-## Phase 7: Testing (`tests/test_smoke.py` plus the official judge)
+## Phase 7: Testing
 
-- `python -m pytest -q` runs fake-data tests: health, idempotency, tick, suppression and reply types.
-- Then run the starter kit's `judge_simulator.py` against our local server, read the low scores and the judge's rationale, and improve the prompt or the fact picking. Repeat.
+- `python -m pytest -q`: 7 tests on the official seed data. They cover health counts, 409/400, **every seed trigger composes without invented numbers**, tick and suppression, intent/off-topic/hostile replies, auto-reply backoff, expiry, and that a hallucinating LLM gets rejected.
+- `python scripts/local_harness.py`: a mini harness. It pushes 5/50/200 contexts, sends triggers in waves, ticks with a simulated clock and prints every message.
+- `python judge_simulator.py` (set your key and `BOT_URL` at the top): the official judge. It passed warmup, auto-reply, intent and hostile.
+- `python scripts/make_submission.py`: writes `submission.jsonl` for the 30 canonical test pairs.
 
 ---
 
 ## Phase 8: Deploying
 
-**Concept: deployment** means putting the server on a computer that's always on, with a public URL.
-- `render.yaml` / `Procfile`: tell Render how to install and start the app.
-- `Dockerfile`: works on any host (Railway, Koyeb, Hugging Face Spaces, Fly).
-- Secrets like `LLM_API_KEY` go in the host's environment settings, **never in Git**.
-- Free hosts may "sleep" when idle. Keep the bot awake with a free pinger (for example UptimeRobot hitting `/v1/healthz` every 5 minutes) during judging.
+**Concept: deployment** means putting the server on an always-on computer with a public URL.
+- `render.yaml`: tells Render how to install and start the app. `Dockerfile` works on other hosts.
+- Secrets like `LLM_API_KEY` go in the host's **Environment** settings, **never in Git**.
+- Free Render instances sleep after about 15 minutes idle and lose memory on restart. Keep the bot awake with a free pinger (UptimeRobot → `/v1/healthz` every 5 min). During judging, the judge's own 60 s health checks keep it awake.
 
 ---
 
@@ -144,4 +153,6 @@ On every tick:
 - **What if the LLM API fails?** The template fallback keeps it working, just less polished.
 - **How do you avoid spamming?** Suppression keys, one message per recipient per tick, and respecting stop or hostile replies.
 - **How would you scale it?** Redis for the store, a queue for composing, per-category prompt tuning, and A/B testing on reply rates.
-- **What would you improve with more time?** Learn from reply data which triggers actually get responses, and rank triggers by expected reply rate instead of fixed priority.
+- **What would you improve with more time?** Learn from reply data which triggers actually get responses, and rank triggers by expected reply rate instead of fixed urgency. Per-kind prompt A/B tests using the `prompt_version` we already record.
+- **Why rules for reply classification instead of the LLM?** Auto-reply and opt-out detection must be instant and 100% predictable, and regex is free. The LLM handles only open questions.
+- **How do you handle new context mid-test?** Versioned store, so the next compose reads the latest version. The pre-compose cache key includes every context version, so stale drafts are never reused.

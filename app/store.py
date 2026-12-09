@@ -10,7 +10,6 @@ Rules from the challenge:
 """
 import threading
 import time
-import uuid
 from typing import Any, Dict, Optional, Tuple
 
 SCOPES = ("category", "merchant", "customer", "trigger")
@@ -45,10 +44,11 @@ class ContextStore:
         with self._lock:
             existing = self._items.get(key)
             if existing is not None and version_num <= existing["version"]:
-                # Same or older version: no-op, but still a valid request.
-                return {"accepted": True, "ack_id": existing["ack_id"],
-                        "stored_at": existing["stored_at"], "noop": True}
-            ack_id = f"ack_{uuid.uuid4().hex[:12]}"
+                # Same or older version: no-op. The spec answers 409 "stale_version".
+                cur = existing["version"]
+                return {"accepted": False, "reason": "stale_version",
+                        "current_version": int(cur) if cur == int(cur) else cur}
+            ack_id = f"ack_{context_id}_v{version}"
             self._items[key] = {"version": version_num, "payload": payload or {},
                                 "stored_at": now, "ack_id": ack_id}
             return {"accepted": True, "ack_id": ack_id, "stored_at": now}
@@ -62,6 +62,15 @@ class ContextStore:
     def all(self, scope: str) -> Dict[str, Any]:
         scope = normalize_scope(scope)
         return {cid: v["payload"] for (s, cid), v in list(self._items.items()) if s == scope}
+
+    def version(self, scope: str, context_id: Optional[str]) -> float:
+        item = self._items.get((normalize_scope(scope), str(context_id)))
+        return item["version"] if item else 0.0
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self.sent_suppression_keys.clear()
 
     def counts(self) -> Dict[str, int]:
         out = {s: 0 for s in SCOPES}

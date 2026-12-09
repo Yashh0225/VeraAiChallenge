@@ -1,73 +1,127 @@
-"""Phase 4: talk to the LLM.
+"""Phase 4: talk to the LLM (Gemini by default).
 
-- Provider is chosen with env vars, so you can switch without code changes:
+Env vars (set them on Render, never commit them):
     LLM_PROVIDER = gemini | openai | groq | none
     LLM_API_KEY  = your key
-    LLM_MODEL    = optional model override
-- temperature 0 + a cache keyed on the prompt -> same input gives same output
-  (the judge checks that answers are stable).
-- Any error or timeout returns None, and the caller falls back to a template.
-  The bot must never crash or go silent.
+    LLM_MODEL    = optional; for Gemini we try a list of models in order
+    LLM_RPM      = requests per minute we allow ourselves (free tiers are small)
+
+Design choices:
+- temperature 0 + a cache keyed on the prompt: same input -> same output.
+- a tiny rate limiter so we don't burn the free quota and get 429 errors.
+- any error or timeout returns None; the caller falls back to a template.
 """
 import hashlib
 import json
 import os
 import threading
+import time
+import urllib.error
 import urllib.request
 from typing import Optional
 
 PROVIDER = os.getenv("LLM_PROVIDER", "gemini").lower()
-API_KEY = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
-DEFAULT_MODELS = {"gemini": "gemini-3.8-flash", "openai": "gpt-4o-mini", "groq": "llama-3.3-70b-versatile"}
-MODEL = os.getenv("LLM_MODEL") or DEFAULT_MODELS.get(PROVIDER, "")
-TIMEOUT = float(os.getenv("LLM_TIMEOUT", "12"))
+API_KEY = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
+TIMEOUT = float(os.getenv("LLM_TIMEOUT", "8"))
+RPM = float(os.getenv("LLM_RPM", "12"))
+
+GEMINI_MODELS = [m for m in [os.getenv("LLM_MODEL")] if m] + [
+    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+OTHER_DEFAULTS = {"openai": "gpt-4o-mini", "groq": "llama-3.3-70b-versatile"}
 
 _cache: dict = {}
 _lock = threading.Lock()
+_calls: list = []           # timestamps of recent calls (rate limiter)
+_dead_models: set = set()   # models that returned 404 for this key
+_cooldown_until = 0.0       # after a 429 we pause LLM calls for a bit
 
 
 def enabled() -> bool:
     return PROVIDER != "none" and bool(API_KEY)
 
 
-def _post_json(url: str, body: dict, headers: dict) -> dict:
+def model_name() -> str:
+    if PROVIDER == "gemini":
+        return next((m for m in GEMINI_MODELS if m not in _dead_models), GEMINI_MODELS[-1])
+    return os.getenv("LLM_MODEL") or OTHER_DEFAULTS.get(PROVIDER, "")
+
+
+def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", **headers})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 
 
-def _call(system: str, user: str) -> str:
+def _call(system: str, user: str, timeout: float) -> str:
     if PROVIDER == "gemini":
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-        body = {
-            "systemInstruction": {"parts": [{"text": system}]},
-            "contents": [{"role": "user", "parts": [{"text": user}]}],
-            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
-        }
-        data = _post_json(url, body, {"x-goog-api-key": API_KEY})
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        for model in [m for m in GEMINI_MODELS if m not in _dead_models]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            body = {"systemInstruction": {"parts": [{"text": system}]},
+                    "contents": [{"role": "user", "parts": [{"text": user}]}],
+                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+            try:
+                data = _post_json(url, body, {"x-goog-api-key": API_KEY}, timeout)
+            except urllib.error.HTTPError as e:
+                if e.code == 404:  # model not available for this key: try the next one
+                    _dead_models.add(model)
+                    print(f"[llm] model {model} not found, trying next")
+                    continue
+                raise
+            parts = data["candidates"][0]["content"]["parts"]
+            return "".join(p.get("text", "") for p in parts if not p.get("thought"))
+        raise RuntimeError("no Gemini model available")
     base = {"openai": "https://api.openai.com/v1", "groq": "https://api.groq.com/openai/v1"}.get(
         PROVIDER, os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"))
-    body = {"model": MODEL, "temperature": 0, "response_format": {"type": "json_object"},
+    body = {"model": model_name(), "temperature": 0, "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
-    data = _post_json(f"{base}/chat/completions", body, {"Authorization": f"Bearer {API_KEY}"})
+    data = _post_json(f"{base}/chat/completions", body, {"Authorization": f"Bearer {API_KEY}"}, timeout)
     return data["choices"][0]["message"]["content"]
 
 
-def complete_json(system: str, user: str) -> Optional[dict]:
+def _take_slot() -> bool:
+    """Simple sliding-window rate limiter. False = over budget, use the template."""
+    now = time.time()
+    with _lock:
+        if now < _cooldown_until:
+            return False
+        while _calls and now - _calls[0] > 60:
+            _calls.pop(0)
+        if len(_calls) >= RPM:
+            return False
+        _calls.append(now)
+        return True
+
+
+def cache_key(system: str, user: str) -> str:
+    return hashlib.sha256((system + user).encode()).hexdigest()
+
+
+def cached(system: str, user: str) -> Optional[dict]:
+    return _cache.get(cache_key(system, user))
+
+
+def complete_json(system: str, user: str, timeout: Optional[float] = None) -> Optional[dict]:
+    global _cooldown_until
     if not enabled():
         return None
-    key = hashlib.sha256((MODEL + system + user).encode()).hexdigest()
-    with _lock:
-        if key in _cache:
-            return _cache[key]
+    key = cache_key(system, user)
+    if key in _cache:
+        return _cache[key]
+    if not _take_slot():
+        return None
     try:
-        text = _call(system, user).strip()
+        text = _call(system, user, timeout or TIMEOUT).strip()
         if text.startswith("```"):
-            text = text.strip("`").split("\n", 1)[-1]
-        result = json.loads(text)
-    except Exception as e:  # network error, timeout, bad JSON...
+            text = text.strip("`").split("\n", 1)[-1].rsplit("```", 1)[0]
+        start, end = text.find("{"), text.rfind("}")
+        result = json.loads(text[start:end + 1])
+    except urllib.error.HTTPError as e:
+        if e.code == 429:
+            _cooldown_until = time.time() + 20
+        print(f"[llm] HTTP {e.code}; falling back")
+        return None
+    except Exception as e:  # timeout, bad JSON, network...
         print(f"[llm] fallback: {type(e).__name__}: {e}")
         return None
     with _lock:
