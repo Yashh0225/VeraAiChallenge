@@ -26,13 +26,15 @@ TIMEOUT = float(os.getenv("LLM_TIMEOUT", "8"))
 RPM = float(os.getenv("LLM_RPM", "12"))
 
 GEMINI_MODELS = [m for m in [os.getenv("LLM_MODEL")] if m] + [
-    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"]
 OTHER_DEFAULTS = {"openai": "gpt-4o-mini", "groq": "llama-3.3-70b-versatile"}
 
 _cache: dict = {}
 _lock = threading.Lock()
 _calls: list = []           # timestamps of recent calls (rate limiter)
 _dead_models: set = set()   # models that returned 404 for this key
+_resting: dict = {}         # model -> time until which we skip it (after a 429)
 _cooldown_until = 0.0       # after a 429 we pause LLM calls for a bit
 STATS = {"calls": 0, "ok": 0, "errors": [], "rate_limited_skips": 0}  # visible at /v1/debug/llm
 
@@ -48,7 +50,8 @@ def enabled() -> bool:
 
 def model_name() -> str:
     if PROVIDER == "gemini":
-        return next((m for m in GEMINI_MODELS if m not in _dead_models), GEMINI_MODELS[-1])
+        now = time.time()
+        return next((m for m in GEMINI_MODELS if m not in _dead_models and _resting.get(m, 0) < now), GEMINI_MODELS[-1])
     return os.getenv("LLM_MODEL") or OTHER_DEFAULTS.get(PROVIDER, "")
 
 
@@ -61,7 +64,8 @@ def _post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
 
 def _call(system: str, user: str, timeout: float) -> str:
     if PROVIDER == "gemini":
-        for model in [m for m in GEMINI_MODELS if m not in _dead_models]:
+        now = time.time()
+        for model in [m for m in GEMINI_MODELS if m not in _dead_models and _resting.get(m, 0) < now]:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             body = {"systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": user}]}],
@@ -73,10 +77,15 @@ def _call(system: str, user: str, timeout: float) -> str:
                     _dead_models.add(model)
                     _err(f"model {model} not found, trying next")
                     continue
+                if e.code == 429:  # this model's free quota is used up: rest it, try the next model
+                    detail = e.read().decode(errors="ignore")
+                    _resting[model] = time.time() + (3600 if "PerDay" in detail or "limit: 0" in detail else 60)
+                    _err(f"429 on {model}: {detail[detail.find('quotaId'):][:160] or detail[:160]}")
+                    continue
                 raise
             parts = data["candidates"][0]["content"]["parts"]
             return "".join(p.get("text", "") for p in parts if not p.get("thought"))
-        raise RuntimeError("no Gemini model available")
+        raise RuntimeError("no Gemini model available right now (all resting after 429)")
     base = {"openai": "https://api.openai.com/v1", "groq": "https://api.groq.com/openai/v1"}.get(
         PROVIDER, os.getenv("LLM_BASE_URL", "https://api.openai.com/v1"))
     body = {"model": model_name(), "temperature": 0, "response_format": {"type": "json_object"},
