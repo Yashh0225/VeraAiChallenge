@@ -136,11 +136,12 @@ def _gather(trigger_id: str) -> Optional[Dict[str, Any]]:
             "category": category, "customer_id": cid, "customer": customer, "key": key}
 
 
-def _compose(c: Dict[str, Any], use_llm: bool) -> Dict[str, Any]:
+def _compose(c: Dict[str, Any], use_llm: bool, llm_timeout: Optional[float] = None) -> Dict[str, Any]:
     ready = READY.get(c["key"])
     if ready:
         return ready
-    msg = composer.compose(c["category"], c["merchant"], c["trigger"], c["customer"], use_llm=use_llm)
+    msg = composer.compose(c["category"], c["merchant"], c["trigger"], c["customer"], use_llm=use_llm,
+                           llm_timeout=llm_timeout)
     if msg["source"] == "llm":
         READY[c["key"]] = msg
     return msg
@@ -153,7 +154,7 @@ def _prewarm_worker():
         try:
             c = _gather(tid)
             if c and c["key"] not in READY:
-                _compose(c, use_llm=True)
+                _compose(c, use_llm=True, llm_timeout=25)  # background: no rush
         except Exception as e:
             print(f"[prewarm] {tid}: {e}")
         time.sleep(60.0 / max(llm.RPM, 1) * 0.5)  # leave half the quota for live calls

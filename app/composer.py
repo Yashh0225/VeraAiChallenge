@@ -390,13 +390,19 @@ def validate(body: str, sheet: Dict[str, Any], previous_bodies: List[str]) -> Op
     return None
 
 
+def _split_for_template(body: str) -> List[str]:
+    """WhatsApp template params: {{2}} = the hook/facts, {{3}} = the final call to action."""
+    parts = re.split(r"(?<!Dr\.)(?<!Mr\.)(?<=[.!?])\s", body.strip())
+    return [" ".join(parts[:-1])[:400] or body[:400], parts[-1][:200]]
+
+
 def suppression_key(trigger: Dict[str, Any], merchant_id: str) -> str:
     return trigger.get("suppression_key") or f"{trigger.get('kind', 'update')}:{merchant_id}:{trigger.get('id', '')}"
 
 
 def compose(category: Dict[str, Any], merchant: Dict[str, Any], trigger: Dict[str, Any],
             customer: Optional[Dict[str, Any]] = None, *, use_llm: bool = True,
-            previous_bodies: Optional[List[str]] = None) -> Dict[str, Any]:
+            llm_timeout: Optional[float] = None, previous_bodies: Optional[List[str]] = None) -> Dict[str, Any]:
     """The function the challenge asks for. Returns body, cta, send_as, suppression_key, rationale."""
     category, merchant, trigger = category or {}, merchant or {}, trigger or {}
     previous_bodies = previous_bodies or []
@@ -411,7 +417,7 @@ def compose(category: Dict[str, Any], merchant: Dict[str, Any], trigger: Dict[st
     )
     body, rationale, source = None, None, "template"
     if use_llm:
-        out = llm.complete_json(SYSTEM_PROMPT, user_prompt)
+        out = llm.complete_json(SYSTEM_PROMPT, user_prompt, timeout=llm_timeout)
         if isinstance(out, dict) and out.get("body"):
             cand = str(out["body"]).strip()
             err = validate(cand, sheet, previous_bodies)
@@ -436,7 +442,7 @@ def compose(category: Dict[str, Any], merchant: Dict[str, Any], trigger: Dict[st
         "rationale": rationale,
         "template_name": f"{'merchant' if customer else 'vera'}_{sheet['trigger_kind']}_v1",
         "template_params": [sheet.get("customer_first_name") or sheet["salutation"],
-                            body.split(". ")[0][:200], body.rsplit(". ", 1)[-1][:200]],
+                            *_split_for_template(body)],
         "next_step": play["next_step"],
         "source": source,
         "prompt_version": PROMPT_VERSION,
