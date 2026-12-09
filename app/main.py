@@ -86,6 +86,13 @@ async def context(request: Request):
     return result
 
 
+@app.get("/v1/debug/llm")
+def debug_llm():
+    """Health of the LLM path (no secrets): call counts, recent errors, rejected drafts."""
+    return {"enabled": llm.enabled(), "provider": llm.PROVIDER, "model": llm.model_name(),
+            "dead_models": sorted(llm._dead_models), "ready_messages": len(READY), **llm.STATS}
+
+
 @app.post("/v1/teardown")
 def teardown():
     STORE.clear()

@@ -46,6 +46,11 @@ for t in tids:
     d = json.loads((EXP / "triggers" / f"{t}.json").read_text())
     call("POST", "/v1/context", {"scope": "trigger", "context_id": t, "version": 1, "payload": d})
 
+import time
+wait = int(os.getenv("WAIT_AFTER_TRIGGERS", "0"))
+if wait:
+    print(f"waiting {wait}s so the bot can pre-compose with the LLM...")
+    time.sleep(wait)
 minute = 30
 for i in range(0, len(tids), 10):
     now = f"2026-04-26T10:{minute:02d}:00Z"

@@ -34,6 +34,12 @@ _lock = threading.Lock()
 _calls: list = []           # timestamps of recent calls (rate limiter)
 _dead_models: set = set()   # models that returned 404 for this key
 _cooldown_until = 0.0       # after a 429 we pause LLM calls for a bit
+STATS = {"calls": 0, "ok": 0, "errors": [], "rate_limited_skips": 0}  # visible at /v1/debug/llm
+
+
+def _err(msg: str) -> None:
+    print(f"[llm] {msg}")
+    STATS["errors"] = (STATS["errors"] + [msg[:300]])[-10:]
 
 
 def enabled() -> bool:
@@ -65,7 +71,7 @@ def _call(system: str, user: str, timeout: float) -> str:
             except urllib.error.HTTPError as e:
                 if e.code == 404:  # model not available for this key: try the next one
                     _dead_models.add(model)
-                    print(f"[llm] model {model} not found, trying next")
+                    _err(f"model {model} not found, trying next")
                     continue
                 raise
             parts = data["candidates"][0]["content"]["parts"]
@@ -109,7 +115,9 @@ def complete_json(system: str, user: str, timeout: Optional[float] = None) -> Op
     if key in _cache:
         return _cache[key]
     if not _take_slot():
+        STATS["rate_limited_skips"] += 1
         return None
+    STATS["calls"] += 1
     try:
         text = _call(system, user, timeout or TIMEOUT).strip()
         if text.startswith("```"):
@@ -119,11 +127,16 @@ def complete_json(system: str, user: str, timeout: Optional[float] = None) -> Op
     except urllib.error.HTTPError as e:
         if e.code == 429:
             _cooldown_until = time.time() + 20
-        print(f"[llm] HTTP {e.code}; falling back")
+        try:
+            detail = e.read().decode()[:200]
+        except Exception:
+            detail = ""
+        _err(f"HTTP {e.code} {detail}")
         return None
     except Exception as e:  # timeout, bad JSON, network...
-        print(f"[llm] fallback: {type(e).__name__}: {e}")
+        _err(f"{type(e).__name__}: {e}")
         return None
+    STATS["ok"] += 1
     with _lock:
         _cache[key] = result
     return result

@@ -417,6 +417,8 @@ def compose(category: Dict[str, Any], merchant: Dict[str, Any], trigger: Dict[st
             err = validate(cand, sheet, previous_bodies)
             if err:
                 print(f"[compose] rejected LLM output ({err}); using template")
+                llm.STATS.setdefault("rejected", [])
+                llm.STATS["rejected"] = (llm.STATS["rejected"] + [f"{err} | {cand[:160]}"])[-10:]
             else:
                 body, rationale, source = cand, str(out.get("rationale", "")).strip(), "llm"
     if not body:
