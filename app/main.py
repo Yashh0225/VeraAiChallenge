@@ -86,6 +86,26 @@ async def context(request: Request):
     return result
 
 
+@app.get("/v1/debug/llm/probe")
+def debug_llm_probe(model: str = "", level: str = "minimal"):
+    """Time one tiny LLM call (no secrets returned)."""
+    import urllib.error
+    m = model or llm.model_name()
+    body = {"contents": [{"role": "user", "parts": [{"text": 'Return JSON {"ok": true}'}]}],
+            "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}
+    if level != "none":
+        body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": level}
+    t = time.time()
+    try:
+        data = llm._post_json(f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent",
+                              body, {"x-goog-api-key": llm.API_KEY}, 40)
+        return {"model": m, "seconds": round(time.time() - t, 2), "ok": True, "usage": data.get("usageMetadata")}
+    except urllib.error.HTTPError as e:
+        return {"model": m, "seconds": round(time.time() - t, 2), "ok": False, "error": f"HTTP {e.code} {e.read().decode(errors='ignore')[:300]}"}
+    except Exception as e:
+        return {"model": m, "seconds": round(time.time() - t, 2), "ok": False, "error": f"{type(e).__name__}: {e}"}
+
+
 @app.get("/v1/debug/llm")
 def debug_llm():
     """Health of the LLM path (no secrets): call counts, recent errors, rejected drafts."""
